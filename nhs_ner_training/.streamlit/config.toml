@@ -1,0 +1,7 @@
+[server]
+# Avoid Streamlit probing optional transformers vision modules (needs torchvision).
+fileWatcherType = "none"
+
+[runner]
+# Reduce native crash risk with PyTorch on macOS.
+fastReruns = false
