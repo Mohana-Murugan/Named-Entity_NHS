@@ -1,5 +1,4 @@
 .env
-output/
 output_llm/
 output_full_llm/
 __pycache__/

@@ -1,0 +1,26 @@
+{
+  "task": "NHS name NER (BIO)",
+  "labels": [
+    "O",
+    "B-NHS",
+    "I-NHS"
+  ],
+  "label2id": {
+    "O": 0,
+    "B-NHS": 1,
+    "I-NHS": 2
+  },
+  "source_kb": "NHS_KB.xlsx (Canonical_Name only)",
+  "fields": [
+    "tokens",
+    "ner_tags",
+    "spans"
+  ],
+  "num_examples": {
+    "train": 4962,
+    "validation": 620,
+    "test": 621
+  },
+  "positive_examples": 6138,
+  "negative_examples": 65
+}
