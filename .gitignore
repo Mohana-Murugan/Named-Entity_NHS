@@ -2,7 +2,6 @@
 output/
 output_llm/
 output_full_llm/
-models/
 __pycache__/
 *.pyc
 .DS_Store

@@ -1,0 +1,18 @@
+{
+  "labels": [
+    "O",
+    "B-NHS",
+    "I-NHS"
+  ],
+  "label2id": {
+    "O": 0,
+    "B-NHS": 1,
+    "I-NHS": 2
+  },
+  "id2label": {
+    "0": "O",
+    "1": "B-NHS",
+    "2": "I-NHS"
+  },
+  "model_name": "bert-base-cased"
+}
