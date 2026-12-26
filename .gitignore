@@ -4,6 +4,7 @@ output_full_llm/
 __pycache__/
 *.pyc
 .DS_Store
+NHS_KB_aliases_template.csv
 
 # Streamlit agent skills (environment-specific symlinks)
 .agents/skills/developing-with-streamlit/

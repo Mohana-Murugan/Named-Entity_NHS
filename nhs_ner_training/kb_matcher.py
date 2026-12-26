@@ -7,29 +7,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 from config import PROJECT_ROOT
+from kb_entries import cached_kb_entries, iter_match_forms, load_kb_entries
 
 BOUNDARY_CHARS = set(" \t\n\r.,;:!?()[]{}\"'/-–—")
 
 
 def load_kb_names(kb_path: Path | None = None) -> list[dict[str, str]]:
-    path = Path(kb_path or PROJECT_ROOT / "NHS_KB.xlsx")
-    df = pd.read_excel(path)
-    required = {"Code", "Canonical_Name"}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"KB file missing columns: {sorted(missing)}")
-
-    records: list[dict[str, str]] = []
-    for row in df[["Code", "Canonical_Name"]].dropna().itertuples(index=False):
-        name = str(row.Canonical_Name).strip()
-        if name:
-            records.append({"code": str(row.Code).strip(), "name": name})
-    if not records:
-        raise ValueError(f"No NHS names found in {path}")
-    return records
+    """Backward-compatible list of {code, name} for callers that expect it."""
+    entries = load_kb_entries(kb_path)
+    return [{"code": e.code, "name": e.canonical_name} for e in entries]
 
 
 def _name_variants(name: str) -> list[str]:
@@ -48,19 +35,13 @@ def _compile_kb_pattern(variant: str) -> re.Pattern[str]:
 
 @lru_cache(maxsize=4)
 def _cached_patterns(kb_path: str) -> tuple[tuple[str, str, re.Pattern[str]], ...]:
-    records = load_kb_names(Path(kb_path))
-    seen: set[tuple[str, str]] = set()
+    """Patterns for canonical names + aliases (manual and auto)."""
+    # Support verifier's pipe-joined multi-path key by using the first path.
+    path = Path(kb_path.split("|")[0])
+    entries = cached_kb_entries(str(path.resolve()), True)
     patterns: list[tuple[str, str, re.Pattern[str]]] = []
-    for record in records:
-        canonical_name = record["name"]
-        for variant in _name_variants(canonical_name):
-            key = (record["code"], variant.casefold())
-            if key in seen:
-                continue
-            seen.add(key)
-            patterns.append(
-                (record["code"], canonical_name, _compile_kb_pattern(variant))
-            )
+    for code, canonical_name, surface in iter_match_forms(entries):
+        patterns.append((code, canonical_name, _compile_kb_pattern(surface)))
     patterns.sort(key=lambda item: len(item[2].pattern), reverse=True)
     return tuple(patterns)
 
@@ -101,7 +82,7 @@ class NHSKBMatcher:
                         "code": code,
                         "start": start,
                         "end": end,
-                        "label": "NHS_SERVICE",
+                        "label": "NHS",
                     }
                 )
 

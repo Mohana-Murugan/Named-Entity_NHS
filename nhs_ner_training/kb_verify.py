@@ -7,10 +7,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 from config import PROJECT_ROOT
-from kb_matcher import _cached_patterns, _has_valid_boundary, _name_variants
+from kb_entries import cached_kb_entries
+from kb_matcher import _cached_patterns, _has_valid_boundary
 
 
 def _normalize_name(name: str) -> str:
@@ -20,34 +19,69 @@ def _normalize_name(name: str) -> str:
 
 @lru_cache(maxsize=8)
 def _load_kb_index(kb_paths_key: str) -> dict[str, dict[str, str]]:
-    """Build normalized-name lookup from one or more Excel KB files."""
+    """Build normalized-name lookup (canonical + aliases) from KB file(s)."""
     paths = [Path(p) for p in kb_paths_key.split("|") if p]
     index: dict[str, dict[str, str]] = {}
+    ambiguous_aliases: set[str] = set()
 
+    loaded: list[tuple[Path, tuple]] = []
     for path in paths:
         if not path.exists():
             continue
-        df = pd.read_excel(path)
-        required = {"Code", "Canonical_Name"}
-        missing = required - set(df.columns)
-        if missing:
-            raise ValueError(f"{path} missing columns: {sorted(missing)}")
+        loaded.append((path, cached_kb_entries(str(path.resolve()), True)))
 
-        for row in df[["Code", "Canonical_Name"]].dropna().itertuples(index=False):
-            code = str(row.Code).strip()
-            canonical = str(row.Canonical_Name).strip()
-            if not canonical:
-                continue
-
-            for variant in _name_variants(canonical):
+    # Pass 1: canonical names always win
+    for path, entries in loaded:
+        for entry in entries:
+            for variant in (
+                entry.canonical_name,
+                re.sub(r"\s+\(", "(", entry.canonical_name),
+                re.sub(r"\s*\(", " (", entry.canonical_name),
+            ):
                 key = _normalize_name(variant)
-                if key in index:
-                    continue
-                index[key] = {
-                    "code": code,
-                    "canonical_name": canonical,
-                    "kb_source": path.name,
-                }
+                if key not in index:
+                    index[key] = {
+                        "code": entry.code,
+                        "canonical_name": entry.canonical_name,
+                        "kb_source": path.name,
+                    }
+
+    # Pass 2: aliases only if not already claimed by a canonical / another alias
+    for path, entries in loaded:
+        for entry in entries:
+            for form in entry.aliases:
+                for variant in (
+                    form,
+                    re.sub(r"\s+\(", "(", form),
+                    re.sub(r"\s*\(", " (", form),
+                ):
+                    key = _normalize_name(variant)
+                    if key in ambiguous_aliases or key in index:
+                        if key in index and index[key]["code"] != entry.code:
+                            # Shared alias across codes — do not use for lookup
+                            if index[key]["canonical_name"].casefold() != key:
+                                # Only drop if current index holder is also an alias collision case;
+                                # never drop a canonical mapping from pass 1.
+                                pass
+                        continue
+                    index[key] = {
+                        "code": entry.code,
+                        "canonical_name": entry.canonical_name,
+                        "kb_source": path.name,
+                    }
+
+    # Resolve alias-only collisions: if two aliases share a key, remove both
+    alias_owners: dict[str, set[str]] = {}
+    for path, entries in loaded:
+        for entry in entries:
+            for form in entry.aliases:
+                key = _normalize_name(form)
+                alias_owners.setdefault(key, set()).add(entry.code)
+    for key, codes in alias_owners.items():
+        if len(codes) > 1 and key in index:
+            # Keep only if index points to a canonical that equals this key
+            if index[key]["canonical_name"].casefold() != key:
+                index.pop(key, None)
 
     if not index:
         raise ValueError("No NHS names loaded from knowledge base files.")
@@ -55,7 +89,7 @@ def _load_kb_index(kb_paths_key: str) -> dict[str, dict[str, str]]:
 
 
 class NHSKBVerifier:
-    """Match model-detected names to Excel KB rows."""
+    """Match model-detected names to Excel KB rows (including aliases)."""
 
     def __init__(self, kb_paths: list[Path] | None = None):
         if kb_paths is None:
@@ -74,7 +108,7 @@ class NHSKBVerifier:
         return self._index.get(key)
 
     def find_in_text(self, text: str) -> list[dict[str, Any]]:
-        """Scan full text for KB names (all results are verified)."""
+        """Scan full text for KB names/aliases (all results are verified)."""
         if not text.strip():
             return []
 
@@ -97,7 +131,7 @@ class NHSKBVerifier:
                         "text": text[start:end],
                         "start": start,
                         "end": end,
-                        "label": "NHS_SERVICE",
+                        "label": "NHS",
                         "verified": True,
                         "code": code,
                         "canonical_name": canonical_name,
@@ -110,7 +144,7 @@ class NHSKBVerifier:
         return entities
 
     def _refine_span(self, full_text: str, entity: dict[str, Any]) -> dict[str, Any] | None:
-        """Find a KB name inside a noisy model span."""
+        """Find a KB name/alias inside a noisy model span."""
         segment = entity["text"]
         base_start = entity["start"]
         best: dict[str, Any] | None = None
@@ -126,7 +160,7 @@ class NHSKBVerifier:
                     "text": full_text[start:end],
                     "start": start,
                     "end": end,
-                    "label": "NHS_SERVICE",
+                    "label": "NHS",
                     "verified": True,
                     "code": code,
                     "canonical_name": canonical_name,

@@ -10,17 +10,23 @@
     "B-NHS": 1,
     "I-NHS": 2
   },
-  "source_kb": "NHS_KB.xlsx (Canonical_Name only)",
+  "source_kb": "NHS_KB.xlsx (Canonical_Name + aliases)",
   "fields": [
     "tokens",
     "ner_tags",
     "spans"
   ],
   "num_examples": {
-    "train": 4962,
-    "validation": 620,
-    "test": 621
+    "train": 5840,
+    "validation": 730,
+    "test": 730
   },
-  "positive_examples": 6138,
-  "negative_examples": 65
+  "positive_examples": 7236,
+  "negative_examples": 64,
+  "alias_stats": {
+    "entries": 4703,
+    "entries_with_aliases": 3122,
+    "total_alias_forms": 4759,
+    "alias_ratio": 0.45
+  }
 }

@@ -11,13 +11,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 from datasets import Dataset, DatasetDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "nhs_ner_generator"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bio import annotate_bio, is_valid_example  # noqa: E402
+from kb_entries import KBEntry, load_kb_entries, write_aliases_template  # noqa: E402
 
 LABEL_LIST = ["O", "B-NHS", "I-NHS"]
 LABEL2ID = {label: idx for idx, label in enumerate(LABEL_LIST)}
@@ -130,17 +131,19 @@ def parse_args() -> argparse.Namespace:
         default=1500,
         help="Extra multi-entity / negative examples beyond one-per-name coverage",
     )
+    parser.add_argument(
+        "--alias-ratio",
+        type=float,
+        default=0.45,
+        help="Probability of using an alias/short-form instead of canonical name",
+    )
+    parser.add_argument(
+        "--write-alias-template",
+        action="store_true",
+        help="Write NHS_KB_aliases_template.csv for review, then exit",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
-
-
-def load_kb_names(kb_path: Path) -> list[str]:
-    """Load NHS names only (Canonical_Name). Codes are ignored."""
-    df = pd.read_excel(kb_path)
-    if "Canonical_Name" not in df.columns:
-        raise ValueError("NHS_KB.xlsx must contain a Canonical_Name column")
-    names = df["Canonical_Name"].dropna().astype(str).str.strip().tolist()
-    return [name for name in names if name]
 
 
 def to_document_case(name: str) -> str:
@@ -171,8 +174,22 @@ def to_document_case(name: str) -> str:
     return "".join(result)
 
 
+def pick_surface_form(entry: KBEntry, rng: random.Random, alias_ratio: float) -> str:
+    """Choose canonical or alias, then apply document casing when useful."""
+    forms = entry.all_forms
+    if len(forms) == 1 or rng.random() > alias_ratio:
+        chosen = entry.canonical_name
+    else:
+        chosen = rng.choice(forms)
+
+    if chosen.isupper() and len(chosen) <= 8 and " " not in chosen:
+        return chosen
+    if chosen.isupper() or chosen == entry.canonical_name:
+        return to_document_case(chosen)
+    return chosen
+
+
 def encode_example(example: dict[str, Any]) -> dict[str, Any]:
-    """Convert string BIO tags to integer IDs and keep spans."""
     tags = example["ner_tags"]
     return {
         "tokens": example["tokens"],
@@ -198,25 +215,37 @@ def split_dataset(
     }
 
 
-def make_single(name: str, rng: random.Random) -> dict[str, Any] | None:
+def make_single(
+    entry: KBEntry,
+    rng: random.Random,
+    alias_ratio: float,
+) -> dict[str, Any] | None:
     patient = rng.choice(PATIENT_NAMES)
-    entity = to_document_case(name)
+    entity = pick_surface_form(entry, rng, alias_ratio)
     text = rng.choice(SINGLE_TEMPLATES).format(patient=patient, entity=entity)
     example = annotate_bio(text, [entity], b_label="B-NHS", i_label="I-NHS")
     if not is_valid_example(example, expect_entities=True):
-        # Fall back to uppercase KB form if casing broke matching
-        text = rng.choice(SINGLE_TEMPLATES).format(patient=patient, entity=name)
-        example = annotate_bio(text, [name], b_label="B-NHS", i_label="I-NHS")
+        text = rng.choice(SINGLE_TEMPLATES).format(
+            patient=patient, entity=entry.canonical_name
+        )
+        example = annotate_bio(
+            text, [entry.canonical_name], b_label="B-NHS", i_label="I-NHS"
+        )
         if not is_valid_example(example, expect_entities=True):
             return None
     return encode_example(example)
 
 
-def make_multi(names: list[str], rng: random.Random, long: bool = False) -> dict[str, Any] | None:
+def make_multi(
+    entries: list[KBEntry],
+    rng: random.Random,
+    alias_ratio: float,
+    long: bool = False,
+) -> dict[str, Any] | None:
     patient = rng.choice(PATIENT_NAMES)
     k = 6 if long else 3
-    picked_raw = rng.sample(names, k=min(k, len(names)))
-    picked = [to_document_case(n) for n in picked_raw]
+    picked_entries = rng.sample(entries, k=min(k, len(entries)))
+    picked = [pick_surface_form(e, rng, alias_ratio) for e in picked_entries]
     if long:
         text = rng.choice(LONG_TEMPLATES).format(
             patient=patient,
@@ -247,27 +276,37 @@ def make_negative(rng: random.Random) -> dict[str, Any]:
     return encode_example(example)
 
 
-def generate_examples(names: list[str], extra_examples: int, seed: int) -> list[dict[str, Any]]:
+def generate_examples(
+    entries: list[KBEntry],
+    extra_examples: int,
+    seed: int,
+    alias_ratio: float,
+) -> list[dict[str, Any]]:
     rng = random.Random(seed)
     examples: list[dict[str, Any]] = []
     seen_tokens: set[tuple[str, ...]] = set()
 
-    # Full coverage: at least one positive example per NHS name
-    for name in names:
-        example = make_single(name, rng)
+    for entry in entries:
+        example = make_single(entry, rng, alias_ratio)
         if example is None:
             continue
         key = tuple(example["tokens"])
         if key in seen_tokens:
-            # Slightly vary by retrying once
-            example = make_single(name, rng)
+            example = make_single(entry, rng, alias_ratio)
             if example is None:
                 continue
             key = tuple(example["tokens"])
         seen_tokens.add(key)
         examples.append(example)
 
-    # Extra realistic multi-entity / negative samples
+        if entry.aliases and rng.random() < 0.35:
+            alias_example = make_single(entry, rng, alias_ratio=1.0)
+            if alias_example is not None:
+                alias_key = tuple(alias_example["tokens"])
+                if alias_key not in seen_tokens:
+                    seen_tokens.add(alias_key)
+                    examples.append(alias_example)
+
     target = len(examples) + extra_examples
     attempts = 0
     while len(examples) < target and attempts < extra_examples * 20:
@@ -276,9 +315,9 @@ def generate_examples(names: list[str], extra_examples: int, seed: int) -> list[
         if roll < 0.12:
             example = make_negative(rng)
         elif roll < 0.30:
-            example = make_multi(names, rng, long=True)
+            example = make_multi(entries, rng, alias_ratio, long=True)
         else:
-            example = make_multi(names, rng, long=False)
+            example = make_multi(entries, rng, alias_ratio, long=False)
         if example is None:
             continue
         key = tuple(example["tokens"])
@@ -290,7 +329,11 @@ def generate_examples(names: list[str], extra_examples: int, seed: int) -> list[
     return examples
 
 
-def export_splits(splits: dict[str, list[dict[str, Any]]], output_dir: Path) -> None:
+def export_splits(
+    splits: dict[str, list[dict[str, Any]]],
+    output_dir: Path,
+    alias_stats: dict[str, Any],
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     for split_name, rows in splits.items():
         path = output_dir / f"{split_name}.json"
@@ -315,11 +358,12 @@ def export_splits(splits: dict[str, list[dict[str, Any]]], output_dir: Path) -> 
         "task": "NHS name NER (BIO)",
         "labels": LABEL_LIST,
         "label2id": LABEL2ID,
-        "source_kb": "NHS_KB.xlsx (Canonical_Name only)",
+        "source_kb": "NHS_KB.xlsx (Canonical_Name + aliases)",
         "fields": ["tokens", "ner_tags", "spans"],
         "num_examples": {k: len(v) for k, v in splits.items()},
         "positive_examples": covered,
         "negative_examples": negatives,
+        "alias_stats": alias_stats,
     }
     (output_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Saved Hugging Face dataset to {output_dir / 'hf_dataset'}")
@@ -327,12 +371,33 @@ def export_splits(splits: dict[str, list[dict[str, Any]]], output_dir: Path) -> 
 
 def main() -> None:
     args = parse_args()
-    names = load_kb_names(args.kb_path)
-    print(f"Loaded {len(names)} NHS names from {args.kb_path} (codes ignored)")
-    examples = generate_examples(names, args.extra_examples, args.seed)
+    if args.write_alias_template:
+        out = write_aliases_template(args.kb_path)
+        print(f"Wrote alias template: {out}")
+        return
+
+    entries = load_kb_entries(args.kb_path, include_auto_aliases=True)
+    with_aliases = sum(1 for e in entries if e.aliases)
+    total_aliases = sum(len(e.aliases) for e in entries)
+    print(
+        f"Loaded {len(entries)} NHS names from {args.kb_path} "
+        f"({with_aliases} with aliases, {total_aliases} alias forms)"
+    )
+    examples = generate_examples(
+        entries, args.extra_examples, args.seed, alias_ratio=args.alias_ratio
+    )
     print(f"Generated {len(examples)} examples")
     splits = split_dataset(examples, args.seed)
-    export_splits(splits, args.output_dir)
+    export_splits(
+        splits,
+        args.output_dir,
+        alias_stats={
+            "entries": len(entries),
+            "entries_with_aliases": with_aliases,
+            "total_alias_forms": total_aliases,
+            "alias_ratio": args.alias_ratio,
+        },
+    )
 
 
 if __name__ == "__main__":
